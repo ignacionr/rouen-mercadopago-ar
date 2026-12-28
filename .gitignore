@@ -1,0 +1,22 @@
+# Build artifacts
+build/
+build-*/
+cmake-build-*/
+result
+result-*
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local secrets & environment files (never commit!)
+.env
+.env.*
+*.local
+*.secret
+*.key
+*.pem
