@@ -454,6 +454,8 @@ Value AdaptiveProcessEngine::build_header_container() const {
     const std::string badge_text = last_error_.empty() ? "CONNECTED" : "ERROR";
     const std::string badge_sev = last_error_.empty() ? "normal" : "critical";
 
+    // Use explicit proportional widths (never "auto") so Dear ImGui tables do not
+    // shift column widths across multi-frame auto-fit passes.
     return make_object({
         {"type", "Container"},
         {"style", "emphasis"},
@@ -463,25 +465,24 @@ Value AdaptiveProcessEngine::build_header_container() const {
                 {"columns", make_array({
                     make_object({
                         {"type", "Column"},
-                        {"width", "stretch"},
+                        {"width", "4"},
                         {"items", make_array({
                             make_object({
                                 {"type", "TextBlock"},
                                 {"text", "MercadoPago Argentina - Operations"},
-                                {"size", "large"},
+                                {"size", "medium"},
                                 {"weight", "bolder"},
                             }),
                             make_object({
                                 {"type", "TextBlock"},
                                 {"text", subtitle},
-                                {"size", "small"},
                                 {"color", "accent"},
                             }),
                         })},
                     }),
                     make_object({
                         {"type", "Column"},
-                        {"width", "auto"},
+                        {"width", "1"},
                         {"items", make_array({
                             make_object({
                                 {"type", "Rouen.StatusBadge"},
@@ -511,14 +512,12 @@ Value AdaptiveProcessEngine::build_error_container() const {
             make_object({
                 {"type", "TextBlock"},
                 {"text", last_error_},
-                {"size", "small"},
             }),
             make_object({
                 {"type", "TextBlock"},
                 {"text", std::format("Token lookup: env '{}' or Rouen registry key '{}'",
                                      config_.token_config.token_env_var,
                                      config_.token_config.registry_key)},
-                {"size", "small"},
                 {"color", "light"},
             }),
         })},
@@ -526,6 +525,20 @@ Value AdaptiveProcessEngine::build_error_container() const {
 }
 
 Value AdaptiveProcessEngine::build_filter_container() const {
+    const std::string limit_str = std::to_string(query_.limit);
+    Array page_choices;
+    bool has_current_limit = false;
+    for (const std::int64_t preset : {5LL, 10LL, 15LL, 25LL, 50LL}) {
+        if (preset == query_.limit) {
+            has_current_limit = true;
+        }
+        const std::string s = std::to_string(preset);
+        page_choices.push_back(make_choice(s, s));
+    }
+    if (!has_current_limit) {
+        page_choices.push_back(make_choice(limit_str, limit_str));
+    }
+
     return make_object({
         {"type", "Container"},
         {"separator", true},
@@ -535,7 +548,7 @@ Value AdaptiveProcessEngine::build_filter_container() const {
                 {"columns", make_array({
                     make_object({
                         {"type", "Column"},
-                        {"width", "stretch"},
+                        {"width", "1"},
                         {"items", make_array({
                             make_object({
                                 {"type", "Input.ChoiceSet"},
@@ -554,7 +567,7 @@ Value AdaptiveProcessEngine::build_filter_container() const {
                     }),
                     make_object({
                         {"type", "Column"},
-                        {"width", "stretch"},
+                        {"width", "1"},
                         {"items", make_array({
                             make_object({
                                 {"type", "Input.ChoiceSet"},
@@ -581,7 +594,7 @@ Value AdaptiveProcessEngine::build_filter_container() const {
                 {"columns", make_array({
                     make_object({
                         {"type", "Column"},
-                        {"width", "stretch"},
+                        {"width", "2"},
                         {"items", make_array({
                             make_object({
                                 {"type", "Input.ChoiceSet"},
@@ -601,19 +614,14 @@ Value AdaptiveProcessEngine::build_filter_container() const {
                     }),
                     make_object({
                         {"type", "Column"},
-                        {"width", "auto"},
+                        {"width", "1"},
                         {"items", make_array({
                             make_object({
                                 {"type", "Input.ChoiceSet"},
                                 {"id", "page_size"},
                                 {"label", "Page size"},
-                                {"value", std::to_string(query_.limit)},
-                                {"choices", make_array({
-                                    make_choice("10", "10"),
-                                    make_choice("15", "15"),
-                                    make_choice("25", "25"),
-                                    make_choice("50", "50"),
-                                })},
+                                {"value", limit_str},
+                                {"choices", Value(std::move(page_choices))},
                             }),
                         })},
                     }),
@@ -622,8 +630,8 @@ Value AdaptiveProcessEngine::build_filter_container() const {
             make_object({
                 {"type", "Input.Text"},
                 {"id", "search"},
-                {"label", "Filter (description, ID, method, ref)"},
-                {"placeholder", "Type to filter current page..."},
+                {"label", "Search"},
+                {"placeholder", "Filter by description, ID, method, or reference..."},
                 {"value", query_.local_filter},
             }),
         })},
@@ -698,102 +706,146 @@ Value AdaptiveProcessEngine::build_summary_container() const {
 }
 
 Value AdaptiveProcessEngine::build_operations_list() const {
-    Array items;
-
     if (!last_result_ || last_result_->operations.empty()) {
-        items.push_back(make_object({
-            {"type", "TextBlock"},
-            {"text", "No operations match the active filters."},
-            {"color", "light"},
-        }));
         return make_object({
             {"type", "Container"},
             {"separator", true},
-            {"items", Value(std::move(items))},
+            {"items", make_array({
+                make_object({
+                    {"type", "TextBlock"},
+                    {"text", "No operations match the active filters."},
+                    {"color", "light"},
+                }),
+            })},
         });
     }
 
-    items.reserve(last_result_->operations.size());
+    auto make_cell = [](Array cell_items) -> Value {
+        return make_object({
+            {"type", "TableCell"},
+            {"items", Value(std::move(cell_items))},
+        });
+    };
+
+    auto make_header_cell = [&](std::string text) -> Value {
+        Array cell_items;
+        cell_items.push_back(make_object({
+            {"type", "TextBlock"},
+            {"text", std::move(text)},
+            {"weight", "bolder"},
+            {"color", "accent"},
+        }));
+        return make_cell(std::move(cell_items));
+    };
+
+    Array rows;
+    rows.reserve(last_result_->operations.size() + 1);
+
+    // Header row
+    rows.push_back(make_object({
+        {"type", "TableRow"},
+        {"cells", make_array({
+            make_header_cell("Date / Channel"),
+            make_header_cell("Operation"),
+            make_header_cell("Amount / Status"),
+            make_header_cell("Action"),
+        })},
+    }));
+
     for (const auto& op : last_result_->operations) {
         const std::string title_line = std::format(
             "[{}] {}",
             to_string(op.direction),
-            truncate_text(op.display_title(), 48));
+            truncate_text(op.display_title(), 52));
 
-        const std::string meta_line = std::format(
-            "{} | {} | {} | #{}",
-            format_timestamp(op.date_created),
-            operation_type_label(op.operation_type),
-            op.payment_method_id.empty() ? op.payment_type_id : op.payment_method_id,
-            op.id);
+        const std::string id_ref_line = op.external_reference.empty()
+            ? std::format("#{}", op.id)
+            : std::format("#{} | Ref: {}", op.id, truncate_text(op.external_reference, 24));
+
+        const std::string method_label = op.payment_method_id.empty() ? op.payment_type_id : op.payment_method_id;
+        const std::string channel_line = method_label.empty()
+            ? std::string(operation_type_label(op.operation_type))
+            : std::format("{} ({})", operation_type_label(op.operation_type), method_label);
 
         const std::string amount_line = format_amount(op.transaction_amount, op.currency_id);
         const std::string status_line = op.installments > 1
             ? std::format("{} ({}x)", op.status, op.installments)
             : op.status;
 
-        items.push_back(make_object({
-            {"type", "Container"},
-            {"separator", true},
-            {"items", make_array({
-                make_object({
-                    {"type", "ColumnSet"},
-                    {"columns", make_array({
-                        make_object({
-                            {"type", "Column"},
-                            {"width", "stretch"},
-                            {"items", make_array({
-                                make_object({
-                                    {"type", "TextBlock"},
-                                    {"text", title_line},
-                                    {"weight", "bolder"},
-                                }),
-                                make_object({
-                                    {"type", "TextBlock"},
-                                    {"text", meta_line},
-                                    {"size", "small"},
-                                    {"color", "light"},
-                                }),
-                            })},
-                        }),
-                        make_object({
-                            {"type", "Column"},
-                            {"width", "auto"},
-                            {"items", make_array({
-                                make_object({
-                                    {"type", "TextBlock"},
-                                    {"text", amount_line},
-                                    {"weight", "bolder"},
-                                    {"horizontalAlignment", "right"},
-                                }),
-                                make_object({
-                                    {"type", "TextBlock"},
-                                    {"text", status_line},
-                                    {"size", "small"},
-                                    {"color", std::string(status_color(op.status))},
-                                    {"horizontalAlignment", "right"},
-                                }),
-                            })},
-                        }),
-                    })},
-                }),
-                make_object({
-                    {"type", "ActionSet"},
-                    {"actions", make_array({
-                        make_execute_action(
-                            std::format("Details #{}", op.id),
-                            "inspect",
-                            make_object({{"payment_id", std::to_string(op.id)}})),
-                    })},
-                }),
+        Array col_date;
+        col_date.push_back(make_object({
+            {"type", "TextBlock"},
+            {"text", format_timestamp(op.date_created)},
+        }));
+        col_date.push_back(make_object({
+            {"type", "TextBlock"},
+            {"text", channel_line},
+            {"color", "light"},
+        }));
+
+        Array col_desc;
+        col_desc.push_back(make_object({
+            {"type", "TextBlock"},
+            {"text", title_line},
+            {"weight", "bolder"},
+        }));
+        col_desc.push_back(make_object({
+            {"type", "TextBlock"},
+            {"text", id_ref_line},
+            {"color", "light"},
+        }));
+
+        Array col_amount;
+        col_amount.push_back(make_object({
+            {"type", "TextBlock"},
+            {"text", amount_line},
+            {"weight", "bolder"},
+        }));
+        col_amount.push_back(make_object({
+            {"type", "TextBlock"},
+            {"text", status_line},
+            {"color", std::string(status_color(op.status))},
+        }));
+
+        Array col_action;
+        col_action.push_back(make_object({
+            {"type", "ActionSet"},
+            {"actions", make_array({
+                make_execute_action(
+                    "Details",
+                    "inspect",
+                    make_object({{"payment_id", std::to_string(op.id)}})),
+            })},
+        }));
+
+        rows.push_back(make_object({
+            {"type", "TableRow"},
+            {"cells", make_array({
+                make_cell(std::move(col_date)),
+                make_cell(std::move(col_desc)),
+                make_cell(std::move(col_amount)),
+                make_cell(std::move(col_action)),
             })},
         }));
     }
 
+    // Proportional column weights prevent ImGui auto-fit column jumping across frames
+    // and scale cleanly from narrow 460px side-by-side cards up to full-width windows.
     return make_object({
         {"type", "Container"},
         {"separator", true},
-        {"items", Value(std::move(items))},
+        {"items", make_array({
+            make_object({
+                {"type", "Table"},
+                {"columns", make_array({
+                    make_object({{"width", "1.35"}}),
+                    make_object({{"width", "2.35"}}),
+                    make_object({{"width", "1.55"}}),
+                    make_object({{"width", "0.75"}}),
+                })},
+                {"rows", Value(std::move(rows))},
+            }),
+        })},
     });
 }
 

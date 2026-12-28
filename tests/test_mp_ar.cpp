@@ -264,6 +264,10 @@ TEST(AdaptiveEngineTest, EmitsValidSingleLineCardAndNeverLeaksToken) {
     EXPECT_EQ(card_line.find('\n'), std::string::npos);
     EXPECT_EQ(card_line.find('\r'), std::string::npos);
     EXPECT_EQ(card_line.find(kFakeToken), std::string::npos);
+    // Regression: avoid ImGui "width":"auto" table columns and "size":"small" bitmap downscaling
+    EXPECT_EQ(card_line.find(R"("width":"auto")"), std::string::npos);
+    EXPECT_EQ(card_line.find(R"("size":"small")"), std::string::npos);
+    EXPECT_NE(card_line.find(R"("type":"Table")"), std::string::npos);
 
     mp_ar::json::Value card_json{};
     ASSERT_EQ(glz::read_json(card_json, card_line), glz::error_code::none);
