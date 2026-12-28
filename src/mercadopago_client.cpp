@@ -17,6 +17,39 @@ std::string strip_trailing_slash(std::string_view url) {
     return std::string(url);
 }
 
+std::string clean_nullable_str(std::string val) {
+    if (val == "null" || val == "None") {
+        return {};
+    }
+    return val;
+}
+
+BankPartyInfo parse_bank_party(const json::Value* party) {
+    BankPartyInfo info{};
+    if (party == nullptr || !party->is_object()) {
+        return info;
+    }
+    info.account_holder_name = clean_nullable_str(json::get_string_or(*party, "account_holder_name"));
+    info.bank_name = clean_nullable_str(json::get_string_or(*party, "long_name"));
+    info.account_alias = clean_nullable_str(json::get_string_or(*party, "account_alias"));
+    info.account_id = clean_nullable_str(json::get_string_or(*party, "account_id"));
+    info.transfer_account_id = clean_nullable_str(json::get_string_or(*party, "transfer_account_id"));
+    if (const auto* ident = json::find_field(*party, "identification"); ident != nullptr) {
+        if (ident->is_string()) {
+            info.identification = clean_nullable_str(ident->get_string());
+        } else if (ident->is_object()) {
+            const std::string t = json::get_string_or(*ident, "type");
+            const std::string n = json::get_string_or(*ident, "number");
+            if (!t.empty() && !n.empty()) {
+                info.identification = std::format("{} {}", t, n);
+            } else {
+                info.identification = n;
+            }
+        }
+    }
+    return info;
+}
+
 Operation parse_operation_object(const json::Value& item, std::string_view account_user_id) {
     Operation op{};
     op.id = json::get_int64_or(item, "id", 0);
@@ -34,37 +67,102 @@ Operation parse_operation_object(const json::Value& item, std::string_view accou
     op.currency_id = json::get_string_or(item, "currency_id", "ARS");
     op.description = json::get_string_or(item, "description");
     op.external_reference = json::get_string_or(item, "external_reference");
+    op.statement_descriptor = json::get_string_or(item, "statement_descriptor");
 
     op.installments = static_cast<int>(json::get_int64_or(item, "installments", 1));
     op.transaction_amount = json::get_double_or(item, "transaction_amount", 0.0);
     op.transaction_amount_refunded = json::get_double_or(item, "transaction_amount_refunded", 0.0);
+    op.taxes_amount = json::get_double_or(item, "taxes_amount", 0.0);
     op.live_mode = json::get_bool_or(item, "live_mode", true);
 
     if (const auto* td = json::find_field(item, "transaction_details"); td != nullptr && td->is_object()) {
         op.net_received_amount = json::get_double_or(*td, "net_received_amount", 0.0);
         op.total_paid_amount = json::get_double_or(*td, "total_paid_amount", op.transaction_amount);
+        op.bank_transfer_id = clean_nullable_str(json::get_string_or(*td, "bank_transfer_id"));
+        op.provider_transaction_id = clean_nullable_str(json::get_string_or(*td, "transaction_id"));
+        op.financial_institution = clean_nullable_str(json::get_string_or(*td, "financial_institution"));
     } else {
         op.net_received_amount = json::get_double_or(item, "net_received_amount", 0.0);
         op.total_paid_amount = op.transaction_amount;
     }
 
+    if (const auto* card = json::find_field(item, "card"); card != nullptr && card->is_object()) {
+        op.card_first_six = json::get_string_or(*card, "first_six_digits");
+        op.card_last_four = json::get_string_or(*card, "last_four_digits");
+        if (const auto* ch = json::find_field(*card, "cardholder"); ch != nullptr && ch->is_object()) {
+            op.cardholder_name = json::get_string_or(*ch, "name");
+        }
+    }
+
     if (const auto* poi = json::find_field(item, "point_of_interaction"); poi != nullptr && poi->is_object()) {
-        op.point_of_interaction_type = json::get_string_or(*poi, "type");
+        op.point_of_interaction_type = clean_nullable_str(json::get_string_or(*poi, "type"));
+        op.point_of_interaction_sub_type = clean_nullable_str(json::get_string_or(*poi, "sub_type"));
+
         if (const auto* biz = json::find_field(*poi, "business_info"); biz != nullptr && biz->is_object()) {
-            op.business_sub_unit = json::get_string_or(*biz, "sub_unit");
+            op.business_unit = clean_nullable_str(json::get_string_or(*biz, "unit"));
+            op.business_sub_unit = clean_nullable_str(json::get_string_or(*biz, "sub_unit"));
+            op.business_branch = clean_nullable_str(json::get_string_or(*biz, "branch"));
+        }
+
+        if (const auto* fd = json::find_field(*poi, "forward_data"); fd != nullptr && fd->is_object()) {
+            op.forward_cvu = clean_nullable_str(json::get_string_or(*fd, "cvu"));
+        }
+
+        if (const auto* ptd = json::find_field(*poi, "transaction_data"); ptd != nullptr && ptd->is_object()) {
+            op.e2e_id = clean_nullable_str(json::get_string_or(*ptd, "e2e_id"));
+            if (op.bank_transfer_id.empty()) {
+                op.bank_transfer_id = clean_nullable_str(json::get_string_or(*ptd, "bank_transfer_id"));
+            }
+            if (op.provider_transaction_id.empty()) {
+                op.provider_transaction_id = clean_nullable_str(json::get_string_or(*ptd, "transaction_id"));
+            }
+            if (op.financial_institution.empty()) {
+                op.financial_institution = clean_nullable_str(json::get_string_or(*ptd, "financial_institution"));
+            }
+            op.foreign_currency = clean_nullable_str(json::get_string_or(*ptd, "transaction_currency"));
+            op.foreign_amount_usd = json::get_double_or(*ptd, "transaction_amount_usd", 0.0);
+            op.fx_rate_usd = json::get_double_or(*ptd, "transaction_rate_usd", 0.0);
+
+            if (const auto* commerce = json::find_field(*ptd, "commerce"); commerce != nullptr && commerce->is_object()) {
+                op.commerce_name = clean_nullable_str(json::get_string_or(*commerce, "name"));
+                op.commerce_mcc = clean_nullable_str(json::get_string_or(*commerce, "mcc"));
+                op.commerce_code = clean_nullable_str(json::get_string_or(*commerce, "code"));
+            }
+
+            if (const auto* bi = json::find_field(*ptd, "bank_info"); bi != nullptr && bi->is_object()) {
+                op.origin_bank_id = clean_nullable_str(json::get_string_or(*bi, "origin_bank_id"));
+                op.bank_payer = parse_bank_party(json::find_field(*bi, "payer"));
+                op.bank_collector = parse_bank_party(json::find_field(*bi, "collector"));
+            }
         }
     }
 
     if (const auto* collector = json::find_field(item, "collector"); collector != nullptr && collector->is_object()) {
         op.collector_id = json::get_string_or(*collector, "id");
+        if (const auto* ident = json::find_field(*collector, "identification"); ident != nullptr && ident->is_object()) {
+            op.collector_id_type = json::get_string_or(*ident, "type");
+            op.collector_id_number = json::get_string_or(*ident, "number");
+        }
     } else {
         op.collector_id = json::get_string_or(item, "collector_id");
     }
 
     op.payer_id = json::get_string_or(item, "payer_id");
-    if (op.payer_id.empty()) {
-        if (const auto* payer = json::find_field(item, "payer"); payer != nullptr && payer->is_object()) {
+    if (const auto* payer = json::find_field(item, "payer"); payer != nullptr && payer->is_object()) {
+        if (op.payer_id.empty()) {
             op.payer_id = json::get_string_or(*payer, "id");
+        }
+        op.payer_email = clean_nullable_str(json::get_string_or(*payer, "email"));
+        const std::string fn = clean_nullable_str(json::get_string_or(*payer, "first_name"));
+        const std::string ln = clean_nullable_str(json::get_string_or(*payer, "last_name"));
+        if (!fn.empty() && !ln.empty()) {
+            op.payer_name = fn + " " + ln;
+        } else {
+            op.payer_name = fn.empty() ? ln : fn;
+        }
+        if (const auto* ident = json::find_field(*payer, "identification"); ident != nullptr && ident->is_object()) {
+            op.payer_id_type = json::get_string_or(*ident, "type");
+            op.payer_id_number = json::get_string_or(*ident, "number");
         }
     }
 
@@ -81,13 +179,59 @@ Operation parse_operation_object(const json::Value& item, std::string_view accou
         }
     }
 
-    if (op.operation_type == "account_fund" || op.operation_type == "card_validation") {
-        op.direction = OperationDirection::Account;
-    } else if (!account_user_id.empty()) {
-        if (!op.collector_id.empty() && op.collector_id == account_user_id) {
-            op.direction = OperationDirection::Incoming;
-        } else if (!op.payer_id.empty() && op.payer_id == account_user_id) {
+    if (const auto* charges = json::find_field(item, "charges_details"); charges != nullptr && charges->is_array()) {
+        for (const auto& ch_item : charges->get_array()) {
+            if (!ch_item.is_object()) {
+                continue;
+            }
+            double amt = 0.0;
+            if (const auto* amounts = json::find_field(ch_item, "amounts"); amounts != nullptr && amounts->is_object()) {
+                amt = json::get_double_or(*amounts, "original", 0.0);
+            }
+            std::string fin_entity;
+            std::string mov_det;
+            if (const auto* meta = json::find_field(ch_item, "metadata"); meta != nullptr && meta->is_object()) {
+                fin_entity = clean_nullable_str(json::get_string_or(*meta, "mov_financial_entity"));
+                mov_det = clean_nullable_str(json::get_string_or(*meta, "mov_detail"));
+            }
+            if (amt > 0.0 || !fin_entity.empty()) {
+                op.charges_details.push_back(ChargeDetail{
+                    .id = json::get_string_or(ch_item, "id"),
+                    .name = json::get_string_or(ch_item, "name"),
+                    .type = json::get_string_or(ch_item, "type"),
+                    .rate = json::get_double_or(ch_item, "rate", 0.0),
+                    .amount = amt,
+                    .financial_entity = std::move(fin_entity),
+                    .mov_detail = std::move(mov_det),
+                });
+            }
+        }
+    }
+
+    // Determine direction & counterparty user ID accurately
+    if (!account_user_id.empty()) {
+        const bool collector_is_me = (!op.collector_id.empty() && op.collector_id == account_user_id);
+        const bool payer_is_me = (!op.payer_id.empty() && op.payer_id == account_user_id);
+        op.is_self_transfer = (collector_is_me && payer_is_me);
+
+        if (!op.collector_id.empty() && !collector_is_me) {
+            op.counterparty_user_id = op.collector_id;
+        } else if (!op.payer_id.empty() && !payer_is_me) {
+            op.counterparty_user_id = op.payer_id;
+        }
+
+        if (op.operation_type == "card_validation") {
+            op.direction = OperationDirection::Account;
+        } else if (op.business_sub_unit == "money_inflows" || op.operation_type == "account_fund") {
+            op.direction = op.is_self_transfer ? OperationDirection::SelfTransfer : OperationDirection::Incoming;
+        } else if (op.business_sub_unit == "money_outflows") {
             op.direction = OperationDirection::Outgoing;
+        } else if (collector_is_me && !payer_is_me) {
+            op.direction = OperationDirection::Incoming;
+        } else if (payer_is_me && !collector_is_me) {
+            op.direction = OperationDirection::Outgoing;
+        } else if (op.is_self_transfer) {
+            op.direction = OperationDirection::SelfTransfer;
         } else {
             op.direction = OperationDirection::Account;
         }
@@ -168,6 +312,50 @@ std::expected<AccountInfo, std::string> MercadoPagoClient::get_account_info() co
         .site_id = json::get_string_or(parsed, "site_id"),
         .country_id = json::get_string_or(parsed, "country_id"),
     };
+}
+
+std::optional<PeerUserInfo> MercadoPagoClient::get_peer_user(std::string_view user_id) const {
+    if (user_id.empty()) {
+        return std::nullopt;
+    }
+    const std::string key(user_id);
+    if (auto it = peer_cache_.find(key); it != peer_cache_.end()) {
+        return it->second;
+    }
+
+    const std::string url = std::format("{}/users/{}", base_url_, CurlHttpClient::url_encode(user_id));
+    auto resp = http_.get(url, auth_headers());
+    if (!resp || resp->status_code < 200 || resp->status_code >= 300) {
+        peer_cache_.emplace(key, std::nullopt);
+        return std::nullopt;
+    }
+
+    json::Value parsed{};
+    if (glz::read_json(parsed, resp->body) != glz::error_code::none || !parsed.is_object()) {
+        peer_cache_.emplace(key, std::nullopt);
+        return std::nullopt;
+    }
+
+    PeerUserInfo info{};
+    info.id = json::get_string_or(parsed, "id", user_id);
+    info.nickname = clean_nullable_str(json::get_string_or(parsed, "nickname"));
+    info.country_id = clean_nullable_str(json::get_string_or(parsed, "country_id"));
+    info.user_type = clean_nullable_str(json::get_string_or(parsed, "user_type"));
+    info.permalink = clean_nullable_str(json::get_string_or(parsed, "permalink"));
+    if (const auto* addr = json::find_field(parsed, "address"); addr != nullptr && addr->is_object()) {
+        info.city = clean_nullable_str(json::get_string_or(*addr, "city"));
+        info.state = clean_nullable_str(json::get_string_or(*addr, "state"));
+    }
+
+    std::optional<PeerUserInfo> result = std::move(info);
+    peer_cache_.emplace(key, result);
+    return result;
+}
+
+void MercadoPagoClient::enrich_counterparty(Operation& op) const {
+    if (!op.counterparty_user_id.empty() && !op.counterparty_user.has_value()) {
+        op.counterparty_user = get_peer_user(op.counterparty_user_id);
+    }
 }
 
 std::string MercadoPagoClient::build_search_url(
@@ -270,11 +458,23 @@ std::expected<SearchResult, std::string> MercadoPagoClient::search_operations(
         return parsed;
     }
 
+    for (auto& op : parsed->operations) {
+        enrich_counterparty(op);
+    }
+
     if (!query.local_filter.empty()) {
         std::erase_if(parsed->operations, [&](const Operation& op) {
             const std::string id_str = std::to_string(op.id);
-            return !icontains(op.description, query.local_filter) &&
+            const std::string title = op.display_title();
+            const std::string party = op.counterparty_summary();
+            return !icontains(title, query.local_filter) &&
+                   !icontains(op.description, query.local_filter) &&
+                   !icontains(party, query.local_filter) &&
+                   !icontains(op.commerce_name, query.local_filter) &&
                    !icontains(op.external_reference, query.local_filter) &&
+                   !icontains(op.e2e_id, query.local_filter) &&
+                   !icontains(op.forward_cvu, query.local_filter) &&
+                   !icontains(op.payer_id_number, query.local_filter) &&
                    !icontains(op.payment_method_id, query.local_filter) &&
                    !icontains(op.operation_type, query.local_filter) &&
                    !icontains(op.status, query.local_filter) &&
@@ -296,7 +496,11 @@ std::expected<Operation, std::string> MercadoPagoClient::get_operation(
     if (resp->status_code < 200 || resp->status_code >= 300) {
         return std::unexpected(format_api_error(resp->status_code, resp->body));
     }
-    return parse_operation_json(resp->body, account_user_id);
+    auto op = parse_operation_json(resp->body, account_user_id);
+    if (op) {
+        enrich_counterparty(*op);
+    }
+    return op;
 }
 
 } // namespace mp_ar

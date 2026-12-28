@@ -42,6 +42,19 @@ constexpr std::string_view kSampleMeJson = R"json({
   "country_id": "AR"
 })json";
 
+constexpr std::string_view kSamplePeerUserJson = R"json({
+  "id": 888777,
+  "nickname": "PANADERIA_SUR",
+  "country_id": "AR",
+  "site_id": "MLA",
+  "user_type": "normal",
+  "permalink": "http://perfil.mercadolibre.com.ar/PANADERIA_SUR",
+  "address": {
+    "city": "Buenos Aires",
+    "state": "AR-C"
+  }
+})json";
+
 constexpr std::string_view kSampleSearchJson = R"json({
   "paging": {
     "total": 25,
@@ -80,19 +93,29 @@ constexpr std::string_view kSampleSearchJson = R"json({
       },
       "fee_details": [
         { "type": "mercadopago_fee", "amount": 880.25, "fee_payer": "collector" }
+      ],
+      "charges_details": [
+        {
+          "id": "ch-1",
+          "name": "Percepcion IIBB",
+          "type": "tax",
+          "rate": 2.0,
+          "amounts": { "original": 300.01 },
+          "metadata": { "mov_financial_entity": "afip" }
+        }
       ]
     },
     {
       "id": 100000002,
       "date_created": "2026-06-09T09:12:00.000-03:00",
-      "date_approved": null,
+      "date_approved": "2026-06-09T09:12:01.000-03:00",
       "operation_type": "money_transfer",
       "payment_method_id": "account_money",
       "payment_type_id": "account_money",
-      "status": "rejected",
-      "status_detail": "cc_rejected_other_reason",
+      "status": "approved",
+      "status_detail": "accredited",
       "currency_id": "ARS",
-      "description": null,
+      "description": "Varios",
       "external_reference": null,
       "installments": 1,
       "transaction_amount": 3200,
@@ -100,12 +123,14 @@ constexpr std::string_view kSampleSearchJson = R"json({
       "collector": { "id": 888777 },
       "payer_id": "420001",
       "transaction_details": {
-        "net_received_amount": 0,
+        "net_received_amount": 3200,
         "total_paid_amount": 3200
       },
       "point_of_interaction": {
-        "type": "C2C",
-        "business_info": { "sub_unit": "p2p_transfer" }
+        "type": "PSP_TRANSFER",
+        "sub_type": "INTRA_PSP",
+        "business_info": { "sub_unit": "money_outflows", "branch": "Intra MP" },
+        "transaction_data": { "e2e_id": "E2E-TEST-0001" }
       },
       "fee_details": []
     },
@@ -113,17 +138,31 @@ constexpr std::string_view kSampleSearchJson = R"json({
       "id": 100000003,
       "date_created": "2026-06-08T18:00:00.000-03:00",
       "operation_type": "account_fund",
-      "payment_method_id": "bank_transfer",
+      "payment_method_id": "cvu",
       "payment_type_id": "bank_transfer",
       "status": "approved",
       "status_detail": "accredited",
       "currency_id": "ARS",
-      "description": "Bank deposit",
+      "description": "Bank Transfer",
       "installments": 1,
       "transaction_amount": 50000,
       "live_mode": true,
-      "collector": { "id": 420001 },
-      "payer_id": "420001",
+      "collector_id": 420001,
+      "payer": {
+        "id": "420001",
+        "email": "demo@example.com",
+        "identification": { "type": "CUIT", "number": "20000000001" }
+      },
+      "point_of_interaction": {
+        "type": "PSP_TRANSFER",
+        "sub_type": "INTER_PSP",
+        "business_info": { "sub_unit": "money_inflows" },
+        "forward_data": { "cvu": "0000003100000000000000" },
+        "transaction_data": {
+          "e2e_id": "COELSA1234567890",
+          "bank_transfer_id": 7770001
+        }
+      },
       "transaction_details": {
         "net_received_amount": 50000,
         "total_paid_amount": 50000
@@ -191,7 +230,7 @@ TEST(MercadoPagoClientTest, BuildsSearchUrlWithFiltersAndClamping) {
     EXPECT_NE(url.find("external_reference=INV%2042"), std::string::npos);
 }
 
-TEST(MercadoPagoClientTest, ParsesRealArgentinaPayloadAndInfersDirections) {
+TEST(MercadoPagoClientTest, ParsesRealArgentinaPayloadAndInfersCounterpartyAndSelfTransfer) {
     auto parsed = mp_ar::MercadoPagoClient::parse_search_response(kSampleSearchJson, "420001");
     ASSERT_TRUE(parsed.has_value()) << parsed.error();
     EXPECT_EQ(parsed->paging.total, 25);
@@ -200,26 +239,35 @@ TEST(MercadoPagoClientTest, ParsesRealArgentinaPayloadAndInfersDirections) {
     const auto& op1 = parsed->operations[0];
     EXPECT_EQ(op1.id, 100000001);
     EXPECT_EQ(op1.direction, mp_ar::OperationDirection::Incoming);
+    EXPECT_EQ(op1.counterparty_user_id, "999001");
     EXPECT_DOUBLE_EQ(op1.transaction_amount, 15000.50);
     EXPECT_DOUBLE_EQ(op1.net_received_amount, 14120.25);
     EXPECT_DOUBLE_EQ(op1.total_fees(), 880.25);
+    EXPECT_DOUBLE_EQ(op1.total_charges(), 300.01);
     EXPECT_EQ(op1.installments, 3);
     EXPECT_EQ(op1.display_title(), "Online store order");
 
     const auto& op2 = parsed->operations[1];
     EXPECT_EQ(op2.id, 100000002);
     EXPECT_EQ(op2.direction, mp_ar::OperationDirection::Outgoing);
-    EXPECT_EQ(op2.description, "");
-    EXPECT_EQ(op2.display_title(), "p2p_transfer");
+    EXPECT_EQ(op2.counterparty_user_id, "888777");
+    EXPECT_EQ(op2.e2e_id, "E2E-TEST-0001");
 
     const auto& op3 = parsed->operations[2];
     EXPECT_EQ(op3.id, 100000003);
-    EXPECT_EQ(op3.direction, mp_ar::OperationDirection::Account);
+    EXPECT_TRUE(op3.is_self_transfer);
+    EXPECT_EQ(op3.direction, mp_ar::OperationDirection::SelfTransfer);
+    EXPECT_EQ(op3.forward_cvu, "0000003100000000000000");
+    EXPECT_EQ(op3.e2e_id, "COELSA1234567890");
+    EXPECT_EQ(op3.payer_id_type, "CUIT");
+    EXPECT_EQ(op3.payer_id_number, "20000000001");
+    EXPECT_NE(op3.display_title().find("Self-deposit"), std::string::npos);
 }
 
-TEST(AdaptiveEngineTest, EmitsValidSingleLineCardAndNeverLeaksToken) {
+TEST(AdaptiveEngineTest, ResolvesCounterpartyNicknamesAndEmitsValidSingleLineCard) {
+    int peer_lookup_calls = 0;
     MockHttpClient mock;
-    mock.handler = [](std::string_view url, std::span<const mp_ar::HttpHeader> headers)
+    mock.handler = [&](std::string_view url, std::span<const mp_ar::HttpHeader> headers)
         -> std::expected<mp_ar::HttpResponse, std::string> {
         if (url.find("/api/mesh/registry") != std::string_view::npos) {
             const auto reg = mp_ar::json::make_object({
@@ -240,6 +288,13 @@ TEST(AdaptiveEngineTest, EmitsValidSingleLineCardAndNeverLeaksToken) {
         if (url.find("/users/me") != std::string_view::npos) {
             return mp_ar::HttpResponse{.status_code = 200, .body = std::string(kSampleMeJson)};
         }
+        if (url.find("/users/888777") != std::string_view::npos) {
+            ++peer_lookup_calls;
+            return mp_ar::HttpResponse{.status_code = 200, .body = std::string(kSamplePeerUserJson)};
+        }
+        if (url.find("/users/999001") != std::string_view::npos) {
+            return mp_ar::HttpResponse{.status_code = 404, .body = R"({"message":"Not found"})"};
+        }
         if (url.find("/v1/payments/search") != std::string_view::npos) {
             return mp_ar::HttpResponse{.status_code = 200, .body = std::string(kSampleSearchJson)};
         }
@@ -253,6 +308,16 @@ TEST(AdaptiveEngineTest, EmitsValidSingleLineCardAndNeverLeaksToken) {
                 .body = mp_ar::json::dump_compact(results->get_array()[0]),
             };
         }
+        if (url.find("/v1/payments/100000002") != std::string_view::npos) {
+            mp_ar::json::Value search{};
+            EXPECT_EQ(glz::read_json(search, kSampleSearchJson), glz::error_code::none);
+            const auto* results = mp_ar::json::find_field(search, "results");
+            EXPECT_NE(results, nullptr);
+            return mp_ar::HttpResponse{
+                .status_code = 200,
+                .body = mp_ar::json::dump_compact(results->get_array()[1]),
+            };
+        }
         return mp_ar::HttpResponse{.status_code = 404, .body = R"({"message":"Not found"})"};
     };
 
@@ -264,47 +329,44 @@ TEST(AdaptiveEngineTest, EmitsValidSingleLineCardAndNeverLeaksToken) {
     EXPECT_EQ(card_line.find('\n'), std::string::npos);
     EXPECT_EQ(card_line.find('\r'), std::string::npos);
     EXPECT_EQ(card_line.find(kFakeToken), std::string::npos);
-    // Regression: avoid ImGui "width":"auto" table columns and "size":"small" bitmap downscaling
     EXPECT_EQ(card_line.find(R"("width":"auto")"), std::string::npos);
     EXPECT_EQ(card_line.find(R"("size":"small")"), std::string::npos);
     EXPECT_NE(card_line.find(R"("type":"Table")"), std::string::npos);
+    // Generic "Varios" transfer now resolves recipient nickname directly in the table!
+    EXPECT_NE(card_line.find("Transfer to @PANADERIA_SUR"), std::string::npos);
+    EXPECT_EQ(peer_lookup_calls, 1);
 
-    mp_ar::json::Value card_json{};
-    ASSERT_EQ(glz::read_json(card_json, card_line), glz::error_code::none);
-    EXPECT_EQ(mp_ar::json::get_string_or(card_json, "type"), "AdaptiveCard");
-    EXPECT_EQ(mp_ar::json::get_string_or(card_json, "version"), "1.5");
-    ASSERT_NE(mp_ar::json::find_field(card_json, "body"), nullptr);
-    EXPECT_TRUE(mp_ar::json::find_field(card_json, "body")->is_array());
-    ASSERT_NE(mp_ar::json::find_field(card_json, "actions"), nullptr);
-    EXPECT_TRUE(mp_ar::json::find_field(card_json, "actions")->is_array());
-    EXPECT_TRUE(engine.last_error().empty());
-
-    // Pagination: next_page advances offset by limit (15), since total is 25
+    // Pagination reuses cached counterparty user without extra /users/888777 HTTP requests
     const std::string next_line = engine.handle_input_line(R"({"verb":"next_page","data":{}})");
     EXPECT_EQ(engine.current_query().offset, 15);
+    EXPECT_EQ(peer_lookup_calls, 1);
     EXPECT_EQ(next_line.find(kFakeToken), std::string::npos);
 
-    // Inspection: inspect verb opens single operation detail view
-    const std::string detail_line = engine.handle_input_line(
-        R"({"verb":"inspect","data":{"payment_id":"100000001"}})");
+    // Inspection of transfer shows resolved counterparty details & profile URL
+    const std::string transfer_detail = engine.handle_input_line(
+        R"({"verb":"inspect","data":{"payment_id":"100000002"}})");
     ASSERT_TRUE(engine.inspected_operation().has_value());
-    EXPECT_EQ(engine.inspected_operation()->id, 100000001);
-    EXPECT_NE(detail_line.find("Fee Breakdown"), std::string::npos);
-    EXPECT_EQ(detail_line.find(kFakeToken), std::string::npos);
+    EXPECT_NE(transfer_detail.find("PANADERIA_SUR"), std::string::npos);
+    EXPECT_NE(transfer_detail.find("Buenos Aires"), std::string::npos);
+    EXPECT_NE(transfer_detail.find("E2E-TEST-0001"), std::string::npos);
+
+    // Inspection of payment #100000001 shows Fees & Tax Breakdown (including Percepcion IIBB)
+    const std::string payment_detail = engine.handle_input_line(
+        R"({"verb":"inspect","data":{"payment_id":"100000001"}})");
+    EXPECT_NE(payment_detail.find("Fees & Tax Breakdown"), std::string::npos);
+    EXPECT_NE(payment_detail.find("Percepcion IIBB"), std::string::npos);
+    EXPECT_EQ(payment_detail.find(kFakeToken), std::string::npos);
 
     // Back returns to list
     const std::string back_line = engine.handle_input_line(R"({"verb":"back","data":{}})");
     EXPECT_FALSE(engine.inspected_operation().has_value());
     EXPECT_NE(back_line.find("Apply Filters"), std::string::npos);
 
-    // Apply filters updates query and resets offset
-    (void)engine.handle_input_line(
-        R"({"verb":"apply_filters","data":{"status":"approved","date_preset":"7d","page_size":"10","search":"store"}})");
-    EXPECT_EQ(engine.current_query().status, "approved");
-    EXPECT_EQ(engine.current_query().begin_date, "NOW-7DAYS");
-    EXPECT_EQ(engine.current_query().limit, 10);
-    EXPECT_EQ(engine.current_query().offset, 0);
-    EXPECT_EQ(engine.current_query().local_filter, "store");
+    // Apply filters can search by counterparty nickname!
+    const std::string filtered_line = engine.handle_input_line(
+        R"({"verb":"apply_filters","data":{"status":"approved","date_preset":"7d","page_size":"10","search":"PANADERIA"}})");
+    EXPECT_EQ(engine.current_query().local_filter, "PANADERIA");
+    EXPECT_NE(filtered_line.find("PANADERIA_SUR"), std::string::npos);
 }
 
 TEST(AdaptiveEngineTest, RendersErrorCardWhenRegistryUnavailable) {

@@ -81,7 +81,18 @@ Value operation_to_json(const Operation& op) {
             {"amount", f.amount},
         }));
     }
-    return make_object({
+    Array charges;
+    charges.reserve(op.charges_details.size());
+    for (const auto& c : op.charges_details) {
+        charges.push_back(make_object({
+            {"name", c.name},
+            {"type", c.type},
+            {"rate", c.rate},
+            {"amount", c.amount},
+            {"financial_entity", c.financial_entity},
+        }));
+    }
+    Object obj{
         {"id", static_cast<double>(op.id)},
         {"date_created", op.date_created},
         {"date_approved", op.date_approved},
@@ -89,23 +100,44 @@ Value operation_to_json(const Operation& op) {
         {"status_detail", op.status_detail},
         {"operation_type", op.operation_type},
         {"direction", std::string(to_string(op.direction))},
+        {"flow", op.flow_description()},
+        {"is_self_transfer", op.is_self_transfer},
+        {"counterparty", op.counterparty_summary()},
         {"payment_method_id", op.payment_method_id},
         {"payment_type_id", op.payment_type_id},
         {"currency_id", op.currency_id},
         {"description", op.display_title()},
+        {"raw_description", op.description},
+        {"commerce_name", op.commerce_name},
         {"external_reference", op.external_reference},
+        {"e2e_id", op.e2e_id},
+        {"bank_transfer_id", op.bank_transfer_id},
+        {"forward_cvu", op.forward_cvu},
         {"installments", static_cast<double>(op.installments)},
         {"transaction_amount", op.transaction_amount},
         {"transaction_amount_refunded", op.transaction_amount_refunded},
         {"net_received_amount", op.net_received_amount},
         {"total_paid_amount", op.total_paid_amount},
         {"total_fees", op.total_fees()},
+        {"total_charges", op.total_charges()},
         {"money_release_status", op.money_release_status},
         {"money_release_date", op.money_release_date},
         {"point_of_interaction_type", op.point_of_interaction_type},
+        {"point_of_interaction_sub_type", op.point_of_interaction_sub_type},
         {"live_mode", op.live_mode},
         {"fee_details", Value(std::move(fees))},
-    });
+        {"charges_details", Value(std::move(charges))},
+    };
+    if (op.counterparty_user) {
+        obj["counterparty_user"] = make_object({
+            {"id", op.counterparty_user->id},
+            {"nickname", op.counterparty_user->nickname},
+            {"city", op.counterparty_user->city},
+            {"state", op.counterparty_user->state},
+            {"permalink", op.counterparty_user->permalink},
+        });
+    }
+    return Value(std::move(obj));
 }
 
 } // namespace
@@ -756,11 +788,17 @@ Value AdaptiveProcessEngine::build_operations_list() const {
         const std::string title_line = std::format(
             "[{}] {}",
             to_string(op.direction),
-            truncate_text(op.display_title(), 52));
+            truncate_text(op.display_title(), 54));
 
-        const std::string id_ref_line = op.external_reference.empty()
-            ? std::format("#{}", op.id)
-            : std::format("#{} | Ref: {}", op.id, truncate_text(op.external_reference, 24));
+        std::string sub_meta = std::format("#{}", op.id);
+        if (op.counterparty_user && !op.counterparty_user->city.empty()) {
+            sub_meta += std::format(" | {}", op.counterparty_user->city);
+        } else if (!op.e2e_id.empty()) {
+            sub_meta += std::format(" | COELSA: {}", truncate_text(op.e2e_id, 14));
+        } else if (!op.external_reference.empty()) {
+            sub_meta += std::format(" | Ref: {}", truncate_text(op.external_reference, 22));
+        }
+        const std::string id_ref_line = std::move(sub_meta);
 
         const std::string method_label = op.payment_method_id.empty() ? op.payment_type_id : op.payment_method_id;
         const std::string channel_line = method_label.empty()
@@ -850,60 +888,281 @@ Value AdaptiveProcessEngine::build_operations_list() const {
 }
 
 Value AdaptiveProcessEngine::build_detail_view(const Operation& op) const {
-    Array facts;
-    facts.push_back(make_fact("Operation ID", std::to_string(op.id)));
-    facts.push_back(make_fact("Direction", std::string(to_string(op.direction))));
-    facts.push_back(make_fact("Description", op.display_title()));
-    facts.push_back(make_fact(
+    const std::string_view my_id = account_ ? std::string_view(account_->id) : std::string_view{};
+
+    auto format_account_role = [&](const std::string& uid,
+                                   const std::string& name,
+                                   const std::string& email,
+                                   const std::string& id_type,
+                                   const std::string& id_num) -> std::string {
+        std::string out;
+        if (!uid.empty()) {
+            if (!my_id.empty() && uid == my_id) {
+                out = account_ && !account_->nickname.empty()
+                    ? std::format("Your Account (@{}, #{})", account_->nickname, uid)
+                    : std::format("Your Account (#{})", uid);
+            } else if (op.counterparty_user && op.counterparty_user->id == uid) {
+                out = std::format("@{} (#{})", op.counterparty_user->display_label(), uid);
+            } else {
+                out = std::format("MP User #{}", uid);
+            }
+        }
+        if (!name.empty()) {
+            out += out.empty() ? name : std::format(" | {}", name);
+        }
+        if (!id_num.empty()) {
+            const std::string ident = id_type.empty() ? id_num : std::format("{} {}", id_type, id_num);
+            out += out.empty() ? ident : std::format(" | {}", ident);
+        }
+        if (!email.empty()) {
+            out += out.empty() ? email : std::format(" | {}", email);
+        }
+        return out.empty() ? "-" : out;
+    };
+
+    // 1. Summary & Flow
+    Array summary_facts;
+    summary_facts.push_back(make_fact("Operation ID", std::to_string(op.id)));
+    summary_facts.push_back(make_fact("Flow", op.flow_description()));
+    summary_facts.push_back(make_fact("Direction", std::string(to_string(op.direction))));
+    summary_facts.push_back(make_fact("Description", op.display_title()));
+    if (!op.description.empty() && op.description != op.display_title()) {
+        summary_facts.push_back(make_fact("Raw Description", op.description));
+    }
+    summary_facts.push_back(make_fact(
         "Status",
         op.status_detail.empty() ? op.status : std::format("{} ({})", op.status, op.status_detail)));
-    facts.push_back(make_fact("Operation Type", op.operation_type.empty() ? "-" : op.operation_type));
-    facts.push_back(make_fact(
+    summary_facts.push_back(make_fact(
         "Payment Method",
         std::format("{} / {}",
                     op.payment_method_id.empty() ? "-" : op.payment_method_id,
                     op.payment_type_id.empty() ? "-" : op.payment_type_id)));
-    facts.push_back(make_fact("Installments", std::to_string(op.installments)));
-    facts.push_back(make_fact("Transaction Amount", format_amount(op.transaction_amount, op.currency_id)));
-    facts.push_back(make_fact("Total Paid", format_amount(op.total_paid_amount, op.currency_id)));
-    facts.push_back(make_fact("Net Received", format_amount(op.net_received_amount, op.currency_id)));
-    facts.push_back(make_fact("Refunded", format_amount(op.transaction_amount_refunded, op.currency_id)));
-    facts.push_back(make_fact("Total Fees", format_amount(op.total_fees(), op.currency_id)));
-    facts.push_back(make_fact("Created", format_timestamp(op.date_created)));
-    facts.push_back(make_fact("Approved", format_timestamp(op.date_approved)));
-    facts.push_back(make_fact(
+    summary_facts.push_back(make_fact("Created", format_timestamp(op.date_created)));
+    summary_facts.push_back(make_fact("Approved", format_timestamp(op.date_approved)));
+    summary_facts.push_back(make_fact(
         "Money Release",
         op.money_release_status.empty()
             ? format_timestamp(op.money_release_date)
             : std::format("{} ({})", op.money_release_status, format_timestamp(op.money_release_date))));
-    facts.push_back(make_fact("External Ref", op.external_reference.empty() ? "-" : op.external_reference));
-    facts.push_back(make_fact("Channel", op.point_of_interaction_type.empty() ? "-" : op.point_of_interaction_type));
-    facts.push_back(make_fact("Mode", op.live_mode ? "Production" : "Sandbox"));
+    if (!op.external_reference.empty()) {
+        summary_facts.push_back(make_fact("External Ref", op.external_reference));
+    }
+    summary_facts.push_back(make_fact("Mode", op.live_mode ? "Production" : "Sandbox"));
+
+    // 2. Parties & Counterparty
+    Array party_facts;
+    if (op.is_self_transfer) {
+        party_facts.push_back(make_fact(
+            "Counterparty",
+            "Same owner (both payer & collector match your MercadoPago account / CUIT)"));
+    } else if (op.counterparty_user) {
+        std::string cp = "@" + op.counterparty_user->display_label();
+        if (!op.counterparty_user->user_type.empty() && op.counterparty_user->user_type != "normal") {
+            cp += " [" + op.counterparty_user->user_type + "]";
+        }
+        cp += " (User #" + op.counterparty_user->id + ")";
+        party_facts.push_back(make_fact("Counterparty", std::move(cp)));
+    } else if (!op.counterparty_summary().empty()) {
+        party_facts.push_back(make_fact("Counterparty", op.counterparty_summary()));
+    }
+
+    if (!op.commerce_name.empty() || !op.statement_descriptor.empty()) {
+        std::string merch = op.commerce_name.empty() ? op.statement_descriptor : op.commerce_name;
+        if (!op.commerce_mcc.empty()) {
+            merch += " (MCC " + op.commerce_mcc + ")";
+        }
+        if (!op.statement_descriptor.empty() && op.statement_descriptor != op.commerce_name) {
+            merch += " | Descriptor: " + op.statement_descriptor;
+        }
+        party_facts.push_back(make_fact("Merchant / Commerce", std::move(merch)));
+    }
+
+    party_facts.push_back(make_fact(
+        "Payer (Sender)",
+        format_account_role(op.payer_id, op.payer_name, op.payer_email, op.payer_id_type, op.payer_id_number)));
+    party_facts.push_back(make_fact(
+        "Collector (Recipient)",
+        format_account_role(op.collector_id, {}, {}, op.collector_id_type, op.collector_id_number)));
+
+    if (!op.bank_payer.empty()) {
+        if (!op.bank_payer.bank_name.empty()) {
+            party_facts.push_back(make_fact("Sender Bank", op.bank_payer.bank_name));
+        }
+        if (!op.bank_payer.account_holder_name.empty()) {
+            party_facts.push_back(make_fact("Sender Account Holder", op.bank_payer.account_holder_name));
+        }
+        if (!op.bank_payer.account_alias.empty()) {
+            party_facts.push_back(make_fact("Sender Alias", op.bank_payer.account_alias));
+        }
+        if (!op.bank_payer.account_id.empty()) {
+            party_facts.push_back(make_fact("Sender CBU/CVU", op.bank_payer.account_id));
+        }
+    }
+
+    if (!op.bank_collector.empty()) {
+        if (!op.bank_collector.bank_name.empty()) {
+            party_facts.push_back(make_fact("Recipient Bank", op.bank_collector.bank_name));
+        }
+        if (!op.bank_collector.account_holder_name.empty()) {
+            party_facts.push_back(make_fact("Recipient Holder", op.bank_collector.account_holder_name));
+        }
+        if (!op.bank_collector.account_alias.empty()) {
+            party_facts.push_back(make_fact("Recipient Alias", op.bank_collector.account_alias));
+        }
+        const std::string rec_acct = !op.bank_collector.account_id.empty()
+            ? op.bank_collector.account_id
+            : op.bank_collector.transfer_account_id;
+        if (!rec_acct.empty()) {
+            party_facts.push_back(make_fact("Recipient CBU/CVU", rec_acct));
+        }
+    }
+
+    // 3. Amounts, Card & Foreign Exchange
+    Array amount_facts;
+    amount_facts.push_back(make_fact("Transaction Amount", format_amount(op.transaction_amount, op.currency_id)));
+    amount_facts.push_back(make_fact("Total Paid", format_amount(op.total_paid_amount, op.currency_id)));
+    amount_facts.push_back(make_fact("Net Received", format_amount(op.net_received_amount, op.currency_id)));
+    if (op.transaction_amount_refunded > 0.0) {
+        amount_facts.push_back(make_fact("Refunded", format_amount(op.transaction_amount_refunded, op.currency_id)));
+    }
+    if (op.installments > 1) {
+        amount_facts.push_back(make_fact("Installments", std::to_string(op.installments)));
+    }
+    if (op.total_fees() > 0.0) {
+        amount_facts.push_back(make_fact("MercadoPago Fees", format_amount(op.total_fees(), op.currency_id)));
+    }
+    if (op.total_charges() > 0.0 || op.taxes_amount > 0.0) {
+        const double charges_val = op.total_charges() > 0.0 ? op.total_charges() : op.taxes_amount;
+        amount_facts.push_back(make_fact("Taxes & Charges", format_amount(charges_val, op.currency_id)));
+    }
+    if (op.foreign_amount_usd > 0.0) {
+        const std::string fx = op.fx_rate_usd > 0.0
+            ? std::format("USD {:.2f} (Rate: ARS {:.2f}/USD, orig currency: {})",
+                          op.foreign_amount_usd,
+                          op.fx_rate_usd,
+                          op.foreign_currency.empty() ? "USD" : op.foreign_currency)
+            : std::format("USD {:.2f}", op.foreign_amount_usd);
+        amount_facts.push_back(make_fact("Foreign Currency", fx));
+    }
+    if (!op.card_last_four.empty()) {
+        std::string card_str = op.card_first_six.empty()
+            ? std::format("**** {}", op.card_last_four)
+            : std::format("{}******{}", op.card_first_six, op.card_last_four);
+        if (!op.cardholder_name.empty()) {
+            card_str += " (" + op.cardholder_name + ")";
+        }
+        amount_facts.push_back(make_fact("Card", std::move(card_str)));
+    }
 
     Array items;
     items.push_back(make_object({
         {"type", "TextBlock"},
-        {"text", std::format("Operation #{}", op.id)},
+        {"text", std::format("Operation #{} - {}", op.id, op.display_title())},
         {"size", "medium"},
         {"weight", "bolder"},
         {"color", std::string(status_color(op.status))},
     }));
     items.push_back(make_object({
         {"type", "FactSet"},
-        {"facts", Value(std::move(facts))},
+        {"facts", Value(std::move(summary_facts))},
     }));
 
-    if (!op.fee_details.empty()) {
+    items.push_back(make_object({
+        {"type", "TextBlock"},
+        {"text", "Counterparty & Accounts"},
+        {"weight", "bolder"},
+        {"color", "accent"},
+        {"separator", true},
+    }));
+    items.push_back(make_object({
+        {"type", "FactSet"},
+        {"facts", Value(std::move(party_facts))},
+    }));
+    if (op.counterparty_user && !op.counterparty_user->permalink.empty()) {
+        items.push_back(make_object({
+            {"type", "ActionSet"},
+            {"actions", make_array({
+                make_object({
+                    {"type", "Action.OpenUrl"},
+                    {"title", std::format("Open @{} Profile", op.counterparty_user->nickname)},
+                    {"url", op.counterparty_user->permalink},
+                }),
+            })},
+        }));
+    }
+
+    items.push_back(make_object({
+        {"type", "TextBlock"},
+        {"text", "Amounts, Card & FX"},
+        {"weight", "bolder"},
+        {"color", "accent"},
+        {"separator", true},
+    }));
+    items.push_back(make_object({
+        {"type", "FactSet"},
+        {"facts", Value(std::move(amount_facts))},
+    }));
+
+    // 4. Interbank / CVU / COELSA Trace (when present)
+    if (!op.forward_cvu.empty() || !op.e2e_id.empty() || !op.bank_transfer_id.empty() || !op.provider_transaction_id.empty()) {
+        Array trace_facts;
+        if (!op.point_of_interaction_sub_type.empty() || !op.business_branch.empty()) {
+            const std::string rail = op.business_branch.empty()
+                ? op.point_of_interaction_sub_type
+                : std::format("{} ({})", op.point_of_interaction_sub_type, op.business_branch);
+            trace_facts.push_back(make_fact("Transfer Rail", rail));
+        }
+        if (!op.forward_cvu.empty()) {
+            trace_facts.push_back(make_fact("Destination CVU", op.forward_cvu));
+        }
+        if (!op.e2e_id.empty()) {
+            trace_facts.push_back(make_fact("COELSA / E2E ID", op.e2e_id));
+        }
+        if (!op.bank_transfer_id.empty()) {
+            trace_facts.push_back(make_fact("Bank Transfer ID", op.bank_transfer_id));
+        }
+        if (!op.provider_transaction_id.empty() && op.provider_transaction_id != op.e2e_id) {
+            trace_facts.push_back(make_fact("Provider Tx ID", op.provider_transaction_id));
+        }
+        if (!op.financial_institution.empty()) {
+            trace_facts.push_back(make_fact("Financial Institution ID", op.financial_institution));
+        }
+        items.push_back(make_object({
+            {"type", "TextBlock"},
+            {"text", "Bank / Interbank Trace"},
+            {"weight", "bolder"},
+            {"color", "accent"},
+            {"separator", true},
+        }));
+        items.push_back(make_object({
+            {"type", "FactSet"},
+            {"facts", Value(std::move(trace_facts))},
+        }));
+    }
+
+    // 5. Fees & Argentine Tax/Perception Breakdown
+    if (!op.fee_details.empty() || !op.charges_details.empty()) {
         Array fee_facts;
         for (const auto& fee : op.fee_details) {
             fee_facts.push_back(make_fact(
                 std::format("{} ({})", fee.type, fee.fee_payer),
                 format_amount(fee.amount, op.currency_id)));
         }
+        for (const auto& ch : op.charges_details) {
+            std::string label = ch.name.empty() ? ch.type : ch.name;
+            if (ch.rate > 0.0) {
+                label += std::format(" ({:.1f}%)", ch.rate);
+            }
+            if (!ch.financial_entity.empty()) {
+                label += " [" + ch.financial_entity + "]";
+            }
+            fee_facts.push_back(make_fact(std::move(label), format_amount(ch.amount, op.currency_id)));
+        }
         items.push_back(make_object({
             {"type", "TextBlock"},
-            {"text", "Fee Breakdown"},
+            {"text", "Fees & Tax Breakdown"},
             {"weight", "bolder"},
+            {"color", "accent"},
             {"separator", true},
         }));
         items.push_back(make_object({

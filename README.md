@@ -7,8 +7,8 @@ A C++23 [Rouen Adaptive Process](https://github.com/ignacionr/rouen) that integr
 - **Native Rouen Adaptive Process (`stdio` JSON protocol)**: emits compact single-line Adaptive Card v1.5 JSON on `stdout` and processes interactive `Action.Execute` / `Action.Submit` events from `stdin`.
 - **Rouen Mesh Registry integration**: resolves the MercadoPago access token at runtime from Rouen's local registry endpoint (`GET /api/mesh/registry?prefix=shared/mercadopago/ar/access_token`), with optional `MERCADOPAGO_ACCESS_TOKEN` environment variable override.
 - **Interactive filtering & pagination**: filter operations by period (`7d`, `30d`, `90d`, `12m`, `all`), status (`approved`, `pending`, `in_process`, `rejected`, `cancelled`, `refunded`, `charged_back`), operation type (`regular_payment`, `money_transfer`, `pos_payment`, `recurring_payment`, `account_fund`), page size, and free-text search.
-- **Operation inspection**: drill down into any operation (`GET /v1/payments/{id}`) to inspect gross amount, net received, refunds, installments, release status, channel, external reference, and fee breakdown.
-- **Direction awareness**: queries `/users/me` to classify operations as `IN` (collector), `OUT` (payer), or `ACCT` (account funding / validation).
+- **Operation inspection**: drill down into any operation (`GET /v1/payments/{id}`) to inspect gross amount, net received, refunds, installments, release status, channel, external reference, COELSA / E2E interbank trace IDs, CVU details, card/FX metadata, and full Argentine fee & tax/perception breakdowns (`fee_details` + `charges_details`).
+- **Counterparty & direction resolution**: queries `/users/me` and caches `/users/{id}` counterparty lookups to distinguish `IN`, `OUT`, and `IN-SELF` (same-owner CVU deposits) and resolve generic `"Varios"` transfers into recipient handles and cities.
 - **Standalone CLI modes**: `--once` (emit a single Adaptive Card JSON line) and `--json` (emit normalized operations JSON for scripting).
 - **Zero embedded secrets**: credentials are never logged, printed to cards, or stored in source control.
 

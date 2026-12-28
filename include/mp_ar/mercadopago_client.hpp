@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace mp_ar {
 
@@ -18,6 +19,8 @@ public:
         std::string base_url = "https://api.mercadopago.com");
 
     [[nodiscard]] std::expected<AccountInfo, std::string> get_account_info() const;
+
+    [[nodiscard]] std::optional<PeerUserInfo> get_peer_user(std::string_view user_id) const;
 
     [[nodiscard]] std::expected<SearchResult, std::string> search_operations(
         const SearchQuery& query,
@@ -40,12 +43,14 @@ public:
         std::string_view account_user_id = {});
 
 private:
+    void enrich_counterparty(Operation& op) const;
     [[nodiscard]] std::vector<HttpHeader> auth_headers() const;
     [[nodiscard]] static std::string format_api_error(long status_code, std::string_view body);
 
     const HttpClient& http_;
     std::string access_token_;
     std::string base_url_;
+    mutable std::unordered_map<std::string, std::optional<PeerUserInfo>> peer_cache_;
 };
 
 } // namespace mp_ar
